@@ -1,0 +1,45 @@
+name: Update StarfallEx Docs
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-docs:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download latest sf_doc.json
+        run: curl -fsSL "https://raw.githubusercontent.com/thegrb93/StarfallEx/gh-pages/sf_doc.json" -o data/sf_doc.json
+
+      - name: Check for changes
+        id: diff
+        run: |
+          if git diff --quiet data/sf_doc.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify embedded docs parse and pass unit tests
+        if: steps.diff.outputs.changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run cargo test --lib
+        if: steps.diff.outputs.changed == 'true'
+        run: cargo test --lib
+
+      - name: Commit and push updated sf_doc.json
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/sf_doc.json
+          git commit -m "chore(docs): update StarfallEx sf_doc.json"
+          git push
