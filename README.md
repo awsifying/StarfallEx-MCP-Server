@@ -1,4 +1,5 @@
 # StarfallEx-MCP-Server
+[![StarfallEx-MCP-Server MCP server](https://glama.ai/mcp/servers/awsifying/StarfallEx-MCP-Server/badges/score.svg)](https://glama.ai/mcp/servers/awsifying/StarfallEx-MCP-Server)
 
 **StarfallEx-MCP-Server** is a Rust MCP (Model Context Protocol) server for **StarfallEx** (Garry's Mod). It gives AI agents instant offline access to the official StarfallEx documentation and `luacheck` validation, preventing GLua hallucinations and catching errors before running scripts in-game.
 
