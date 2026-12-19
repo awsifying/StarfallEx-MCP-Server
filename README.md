@@ -1,7 +1,28 @@
-# StarfallEx-MCP-Server
-[![StarfallEx-MCP-Server MCP server](https://glama.ai/mcp/servers/awsifying/StarfallEx-MCP-Server/badges/score.svg)](https://glama.ai/mcp/servers/awsifying/StarfallEx-MCP-Server)
+<p align="center">
+  <img src=".github/assets/logo.jpg" alt="StarfallEx MCP Server" width="160" />
+</p>
 
-**StarfallEx-MCP-Server** is a Rust MCP (Model Context Protocol) server for **StarfallEx** (Garry's Mod). It gives AI agents instant offline access to the official StarfallEx documentation and `luacheck` validation, preventing GLua hallucinations and catching errors before running scripts in-game.
+<h1 align="center">StarfallEx-MCP-Server</h1>
+
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/awsifying/StarfallEx-MCP-Server">
+    <img src="https://glama.ai/mcp/servers/awsifying/StarfallEx-MCP-Server/badges/score.svg" alt="StarfallEx-MCP-Server MCP server" />
+  </a>
+  &nbsp;
+  <a href="https://www.rust-lang.org">
+    <img src="https://img.shields.io/badge/built%20with-Rust-1b2326?style=flat&labelColor=0e1618&logo=rust&logoColor=white" alt="Built with Rust" />
+  </a>
+  &nbsp;
+  <img src="https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows%2010%2F11-1b2326?style=flat&labelColor=0e1618" alt="Platform: Linux | macOS | Windows 10/11" />
+  &nbsp;
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-1b2326?style=flat&labelColor=0e1618" alt="License: MIT" />
+  </a>
+</p>
+
+<p align="center">
+  A Rust-based <a href="https://modelcontextprotocol.io">Model Context Protocol</a> server for <a href="https://github.com/thegrb93/StarfallEx"><strong>StarfallEx</strong></a> (Garry's Mod). Gives AI agents instant offline access to the official API documentation and <a href="https://github.com/lunarmodules/luacheck">luacheck</a> validation — preventing GLua hallucinations and catching errors before you run scripts in-game.
+</p>
 
 ---
 
