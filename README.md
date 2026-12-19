@@ -5,19 +5,13 @@
 <h1 align="center">StarfallEx-MCP-Server</h1>
 
 <p align="center">
-  <a href="https://glama.ai/mcp/servers/awsifying/StarfallEx-MCP-Server">
-    <img src="https://glama.ai/mcp/servers/awsifying/StarfallEx-MCP-Server/badges/score.svg" alt="StarfallEx-MCP-Server MCP server" />
-  </a>
+  <a href="https://glama.ai/mcp/servers/awsifying/StarfallEx-MCP-Server"><img src="https://glama.ai/mcp/servers/awsifying/StarfallEx-MCP-Server/badges/score.svg" alt="StarfallEx-MCP-Server MCP server" /></a>
   &nbsp;
-  <a href="https://www.rust-lang.org">
-    <img src="https://img.shields.io/badge/built%20with-Rust-1b2326?style=flat&labelColor=0e1618&logo=rust&logoColor=white" alt="Built with Rust" />
-  </a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/built%20with-Rust-1b2326?style=flat&labelColor=0e1618&logo=rust&logoColor=white" alt="Built with Rust" /></a>
   &nbsp;
   <img src="https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows%2010%2F11-1b2326?style=flat&labelColor=0e1618" alt="Platform: Linux | macOS | Windows 10/11" />
   &nbsp;
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/license-MIT-1b2326?style=flat&labelColor=0e1618" alt="License: MIT" />
-  </a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1b2326?style=flat&labelColor=0e1618" alt="License: MIT" /></a>
 </p>
 
 <p align="center">
