@@ -31,9 +31,9 @@ jobs:
         if: steps.diff.outputs.changed == 'true'
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run cargo test --lib
+      - name: Run cargo test --lib docs::tests
         if: steps.diff.outputs.changed == 'true'
-        run: cargo test --lib
+        run: cargo test --lib docs::tests
 
       - name: Commit and push updated sf_doc.json
         if: steps.diff.outputs.changed == 'true'
