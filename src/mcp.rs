@@ -192,7 +192,7 @@ impl<'a> McpServer<'a> {
                             .unwrap_or_else(|_| "[]".to_string());
                         tool_ok(text)
                     }
-                    Err(e) => tool_error(&e),
+                    Err(e) => tool_error(&e.to_string()),
                 }
             }
             "get_sf_globals" => {
@@ -216,7 +216,7 @@ impl<'a> McpServer<'a> {
                             .unwrap_or_else(|_| "{}".to_string());
                         tool_ok(text)
                     }
-                    Err(e) => tool_error(&e),
+                    Err(e) => tool_error(&e.to_string()),
                 }
             }
             unknown => tool_error(&format!("Unknown tool: {}", unknown)),
@@ -226,7 +226,7 @@ impl<'a> McpServer<'a> {
 
 fn write_json_line<W: Write>(writer: &mut W, resp: &JsonRpcResponse) -> io::Result<()> {
     let serialized = serde_json::to_string(resp)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
     writer.write_all(serialized.as_bytes())?;
     writer.write_all(b"\n")?;
     writer.flush()

@@ -1,23 +1,196 @@
 use crate::docs::{DocsIndex, HookCheck, MemberCheck};
+use full_moon::ast::{
+    self, Ast, Block, Call, Expression, FunctionArgs, Index, Prefix, Suffix, Var, VarExpression,
+};
+use full_moon::tokenizer::{Position, StringLiteralQuoteType, Token, TokenReference, TokenType};
+use full_moon::visitors::{Visit, Visitor};
+use full_moon::LuaVersion;
 use serde::Serialize;
 use std::collections::HashSet;
+use std::fmt::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
+
+const HOT_HOOKS: &[&str] = &["think", "tick", "render", "drawhud", "renderoffscreen"];
+const EXPENSIVE_HOOK_CALLS: &[(&str, &str)] = &[
+    ("render", "createFont"),
+    ("render", "createRenderTarget"),
+    ("material", "create"),
+    ("mesh", "createFromTable"),
+];
+const QUOTA_FUNCTIONS: &[&str] = &["quotaAverage", "quotaUsed", "quotaMax"];
+const NET_GUARD_CALLS: &[(&str, &str)] = &[
+    ("net", "getBytesLeft"),
+    ("net", "getBitsLeft"),
+    ("timer", "curtime"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Realm {
+    Shared,
+    Server,
+    Client,
+}
+
+impl Realm {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "shared" => Some(Self::Shared),
+            "server" => Some(Self::Server),
+            "client" => Some(Self::Client),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Server => "server",
+            Self::Client => "client",
+        }
+    }
+
+    fn from_directives(has_server: bool, has_client: bool) -> Self {
+        match (has_server, has_client) {
+            (true, false) => Self::Server,
+            (false, true) => Self::Client,
+            (true, true) | (false, false) => Self::Shared,
+        }
+    }
+
+    fn conflicts_with(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Server, Self::Client) | (Self::Client, Self::Server)
+        )
+    }
+}
+
+impl fmt::Display for Realm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug)]
+pub enum LintError {
+    InvalidRealm(String),
+    TempDir(io::Error),
+    TempWrite {
+        file: &'static str,
+        source: io::Error,
+    },
+    LuacheckExec {
+        bin: PathBuf,
+        source: io::Error,
+    },
+    LuacheckFailed {
+        code: i32,
+        stdout: String,
+        stderr: String,
+    },
+}
+
+impl fmt::Display for LintError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRealm(realm) => write!(
+                f,
+                "Invalid realm '{}'. Expected one of: shared, server, client",
+                realm
+            ),
+            Self::TempDir(source) => write!(f, "Failed to create temp dir: {}", source),
+            Self::TempWrite { file, source } => {
+                write!(f, "Failed to write temp {}: {}", file, source)
+            }
+            Self::LuacheckExec { bin, source } => {
+                write!(
+                    f,
+                    "Failed to execute luacheck ({}): {}",
+                    bin.display(),
+                    source
+                )
+            }
+            Self::LuacheckFailed {
+                code,
+                stdout,
+                stderr,
+            } => write!(
+                f,
+                "luacheck failed with exit code {}: {}{}",
+                code, stdout, stderr
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LintError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::TempDir(source)
+            | Self::TempWrite { source, .. }
+            | Self::LuacheckExec { source, .. } => Some(source),
+            Self::InvalidRealm(_) | Self::LuacheckFailed { .. } => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Diagnostic {
     pub line: usize,
     pub column: usize,
     pub code: String,
-    pub severity: String,
+    pub severity: Severity,
     pub message: String,
+}
+
+impl Diagnostic {
+    fn new(
+        line: usize,
+        column: usize,
+        code: impl Into<String>,
+        severity: Severity,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            line,
+            column,
+            code: code.into(),
+            severity,
+            message: message.into(),
+        }
+    }
+
+    fn at_pos(
+        pos: Position,
+        code: impl Into<String>,
+        severity: Severity,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            pos.line().max(1),
+            pos.character().max(1),
+            code,
+            severity,
+            message,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LintReport {
     pub ok: bool,
-    pub realm: String,
+    pub realm: Realm,
     pub luacheck_available: bool,
     pub error_count: usize,
     pub warning_count: usize,
@@ -28,7 +201,7 @@ pub fn check_code(
     docs: &DocsIndex,
     code: &str,
     realm_override: Option<&str>,
-) -> Result<LintReport, String> {
+) -> Result<LintReport, LintError> {
     let custom_bin = std::env::var("STARFALL_LUACHECK_BIN")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -40,110 +213,32 @@ pub fn check_code_with_luacheck(
     code: &str,
     realm_override: Option<&str>,
     luacheck_bin_override: Option<&str>,
-) -> Result<LintReport, String> {
-    let mut diagnostics = Vec::new();
+) -> Result<LintReport, LintError> {
+    let ast_result = full_moon::parse_fallible(code, LuaVersion::luajit());
+    let ast = ast_result.ast();
+
     let known_directives = docs.directive_names();
+    let directives = analyze_directives(ast, code, &known_directives);
+    let realm = resolve_realm(realm_override, &directives)?;
 
-    let mut has_server = false;
-    let mut has_client = false;
-    let mut has_shared = false;
+    let mut diagnostics = directives.diagnostics;
+    diagnostics.extend(run_starfall_static_checks(docs, ast, realm));
 
-    for (idx, raw_line) in code.lines().enumerate() {
-        let line_num = idx + 1;
-        let trimmed = raw_line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("--@") {
-            let dir_name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if dir_name.is_empty() {
-                continue;
-            }
-            let lower = dir_name.to_ascii_lowercase();
-            match lower.as_str() {
-                "server" => has_server = true,
-                "client" => has_client = true,
-                "shared" => has_shared = true,
-                _ => {}
-            }
-            if !known_directives.contains(&lower) {
-                let col = raw_line.find("--@").map(|i| i + 1).unwrap_or(1);
-                diagnostics.push(Diagnostic {
-                    line: line_num,
-                    column: col,
-                    code: "SF001".to_string(),
-                    severity: "warning".to_string(),
-                    message: format!("Unknown StarfallEx directive '--@{}'", dir_name),
-                });
-            }
-        }
-    }
+    let (luacheck_available, external_diags) = run_external_checks(
+        docs,
+        code,
+        realm,
+        luacheck_bin_override,
+        ast_result.errors(),
+    )?;
+    diagnostics.extend(external_diags);
 
-    if has_server && has_client {
-        diagnostics.push(Diagnostic {
-            line: 1,
-            column: 1,
-            code: "SF002".to_string(),
-            severity: "error".to_string(),
-            message: "Conflicting realm directives: both '--@server' and '--@client' are present"
-                .to_string(),
-        });
-    }
-
-    let effective_realm = match realm_override
-        .map(|r| r.trim().to_ascii_lowercase())
-        .filter(|r| !r.is_empty())
-    {
-        Some(r) if matches!(r.as_str(), "shared" | "server" | "client") => r,
-        Some(other) => {
-            return Err(format!(
-                "Invalid realm '{}'. Expected one of: shared, server, client",
-                other
-            ));
-        }
-        None => {
-            if has_server && !has_client {
-                "server".to_string()
-            } else if has_client && !has_server {
-                "client".to_string()
-            } else if has_shared {
-                "shared".to_string()
-            } else {
-                "shared".to_string()
-            }
-        }
-    };
-
-    diagnostics.extend(run_starfall_static_checks(docs, code, &effective_realm));
-
-    let luacheck_available = match find_luacheck(luacheck_bin_override) {
-        Some(bin_path) => match run_luacheck(docs, code, &effective_realm, &bin_path) {
-            Ok(luacheck_diags) => {
-                diagnostics.extend(luacheck_diags);
-                true
-            }
-            Err(e) => return Err(e),
-        },
-        None => {
-            diagnostics.push(Diagnostic {
-                line: 1,
-                column: 1,
-                code: "SF000".to_string(),
-                severity: "warning".to_string(),
-                message: "luacheck is not installed or not found on PATH; Lua syntax/globals check was skipped (StarfallEx static checks still ran). Install via: luarocks install luacheck".to_string(),
-            });
-            false
-        }
-    };
-
-    diagnostics.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.column.cmp(&b.column)));
-
-    let error_count = diagnostics.iter().filter(|d| d.severity == "error").count();
-    let warning_count = diagnostics.iter().filter(|d| d.severity == "warning").count();
+    diagnostics.sort_by_key(|d| (d.line, d.column));
+    let (error_count, warning_count) = count_severities(&diagnostics);
 
     Ok(LintReport {
         ok: error_count == 0 && warning_count == 0,
-        realm: effective_realm,
+        realm,
         luacheck_available,
         error_count,
         warning_count,
@@ -151,701 +246,938 @@ pub fn check_code_with_luacheck(
     })
 }
 
-fn run_starfall_static_checks(
+fn count_severities(diagnostics: &[Diagnostic]) -> (usize, usize) {
+    diagnostics
+        .iter()
+        .fold((0, 0), |(errors, warnings), diag| match diag.severity {
+            Severity::Error => (errors + 1, warnings),
+            Severity::Warning => (errors, warnings + 1),
+        })
+}
+
+struct DirectiveReport {
+    has_server: bool,
+    has_client: bool,
+    diagnostics: Vec<Diagnostic>,
+}
+
+fn resolve_realm(
+    realm_override: Option<&str>,
+    directives: &DirectiveReport,
+) -> Result<Realm, LintError> {
+    let explicit = realm_override.map(str::trim).filter(|s| !s.is_empty());
+    match explicit {
+        Some(raw) => {
+            Realm::parse(raw).ok_or_else(|| LintError::InvalidRealm(raw.to_ascii_lowercase()))
+        }
+        None => Ok(Realm::from_directives(
+            directives.has_server,
+            directives.has_client,
+        )),
+    }
+}
+
+fn analyze_directives(
+    ast: &Ast,
+    source: &str,
+    known_directives: &HashSet<String>,
+) -> DirectiveReport {
+    let mut visitor = DirectiveVisitor {
+        source,
+        known_directives,
+        has_server: false,
+        has_client: false,
+        diagnostics: Vec::new(),
+    };
+    visitor.visit_ast(ast);
+
+    if visitor.has_server && visitor.has_client {
+        visitor.diagnostics.push(Diagnostic::new(
+            1,
+            1,
+            "SF002",
+            Severity::Error,
+            "Conflicting realm directives: both '--@server' and '--@client' are present",
+        ));
+    }
+
+    DirectiveReport {
+        has_server: visitor.has_server,
+        has_client: visitor.has_client,
+        diagnostics: visitor.diagnostics,
+    }
+}
+
+struct DirectiveVisitor<'a> {
+    source: &'a str,
+    known_directives: &'a HashSet<String>,
+    has_server: bool,
+    has_client: bool,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Visitor for DirectiveVisitor<'_> {
+    fn visit_single_line_comment(&mut self, token: &Token) {
+        let TokenType::SingleLineComment { comment } = token.token_type() else {
+            return;
+        };
+        let pos = token.start_position();
+        if !is_only_whitespace_before_on_line(self.source, pos) {
+            return;
+        }
+        let Some(rest) = comment.strip_prefix('@') else {
+            return;
+        };
+        let dir_name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if dir_name.is_empty() {
+            return;
+        }
+
+        let lower = dir_name.to_ascii_lowercase();
+        match lower.as_str() {
+            "server" => self.has_server = true,
+            "client" => self.has_client = true,
+            _ => {}
+        }
+
+        if !self.known_directives.contains(&lower) {
+            self.diagnostics.push(Diagnostic::at_pos(
+                pos,
+                "SF001",
+                Severity::Warning,
+                format!("Unknown StarfallEx directive '--@{}'", dir_name),
+            ));
+        }
+    }
+}
+
+fn is_only_whitespace_before_on_line(source: &str, pos: Position) -> bool {
+    let end = pos.bytes().min(source.len());
+    let prefix = &source.as_bytes()[..end];
+    let line_start = prefix
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |idx| idx + 1);
+    prefix[line_start..]
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
+fn run_external_checks(
     docs: &DocsIndex,
     code: &str,
-    effective_realm: &str,
-) -> Vec<Diagnostic> {
-    let mut diags = Vec::new();
-    let no_comments = strip_lua_comments(code);
-    let masked = mask_lua_strings(&no_comments);
+    realm: Realm,
+    luacheck_bin_override: Option<&str>,
+    parse_errors: &[full_moon::Error],
+) -> Result<(bool, Vec<Diagnostic>), LintError> {
+    let Some(bin_path) = find_luacheck(luacheck_bin_override) else {
+        let mut diagnostics = Vec::with_capacity(parse_errors.len() + 1);
+        diagnostics.push(Diagnostic::new(
+            1,
+            1,
+            "SF000",
+            Severity::Warning,
+            "luacheck is not installed or not found on PATH; globals check was skipped (full_moon syntax parsing and StarfallEx static checks still ran). Install via: luarocks install luacheck",
+        ));
+        diagnostics.extend(parse_errors.iter().map(|err| {
+            let (start, _) = err.range();
+            Diagnostic::at_pos(
+                start,
+                "SF003",
+                Severity::Error,
+                err.error_message().into_owned(),
+            )
+        }));
+        return Ok((false, diagnostics));
+    };
 
-    check_library_members(docs, &masked, effective_realm, &mut diags);
-    check_type_methods(docs, &masked, &mut diags);
-    check_hooks_and_hot_bodies(docs, &no_comments, &masked, effective_realm, &mut diags);
-    check_cpu_timers(&masked, &mut diags);
-    check_net_protocol(&no_comments, &masked, effective_realm, &mut diags);
-
-    diags
+    let diagnostics = run_luacheck(docs, code, realm, &bin_path)?;
+    Ok((true, diagnostics))
 }
 
-fn check_library_members(
-    docs: &DocsIndex,
-    masked: &str,
-    effective_realm: &str,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let bytes = masked.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
+fn run_starfall_static_checks(docs: &DocsIndex, ast: &Ast, realm: Realm) -> Vec<Diagnostic> {
+    let mut visitor = StarfallLintVisitor {
+        docs,
+        realm,
+        scopes: LexicalScopes::root(),
+        diagnostics: Vec::new(),
+        has_quota_check: false,
+        zero_timers: Vec::new(),
+        net: NetProtocolState::default(),
+    };
+    visitor.visit_ast(ast);
+    visitor.finish()
+}
 
-    while i < len {
-        if is_ident_start(bytes[i]) {
-            let start = i;
-            let prev_is_accessor = start > 0
-                && (bytes[start - 1] == b'.'
-                    || bytes[start - 1] == b':'
-                    || is_ident_char(bytes[start - 1]));
+struct LexicalScopes<'a> {
+    outer: Option<&'a LexicalScopes<'a>>,
+    frames: Vec<HashSet<String>>,
+}
 
-            while i < len && is_ident_char(bytes[i]) {
-                i += 1;
-            }
-            let lib = &masked[start..i];
-
-            if !prev_is_accessor && i < len && bytes[i] == b'.' {
-                let dot_pos = i;
-                let mem_start = dot_pos + 1;
-                if mem_start < len && is_ident_start(bytes[mem_start]) {
-                    let mut mem_end = mem_start;
-                    while mem_end < len && is_ident_char(bytes[mem_end]) {
-                        mem_end += 1;
-                    }
-                    let member = &masked[mem_start..mem_end];
-                    let (line, col) = offset_to_line_col(masked, start);
-
-                    match docs.library_member_check(lib, member) {
-                        MemberCheck::NotALibrary => {}
-                        MemberCheck::WrongCase { suggestion, .. } => {
-                            diags.push(Diagnostic {
-                                line,
-                                column: col,
-                                code: "SF101".to_string(),
-                                severity: "error".to_string(),
-                                message: format!(
-                                    "Unknown StarfallEx function/field '{}.{}' (did you mean '{}.{}'?)",
-                                    lib, member, lib, suggestion
-                                ),
-                            });
-                        }
-                        MemberCheck::Unknown => {
-                            diags.push(Diagnostic {
-                                line,
-                                column: col,
-                                code: "SF101".to_string(),
-                                severity: "error".to_string(),
-                                message: format!(
-                                    "Unknown StarfallEx library member '{}.{}'",
-                                    lib, member
-                                ),
-                            });
-                        }
-                        MemberCheck::Found { realm } => {
-                            if realms_conflict(effective_realm, &realm) {
-                                diags.push(Diagnostic {
-                                    line,
-                                    column: col,
-                                    code: "SF105".to_string(),
-                                    severity: "error".to_string(),
-                                    message: format!(
-                                        "'{}.{}' is {}-only and cannot be used in a '--@{}' script",
-                                        lib, member, realm, effective_realm
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                    i = mem_end;
-                    continue;
-                }
-            }
-        } else {
-            i += 1;
+impl<'a> LexicalScopes<'a> {
+    fn root() -> Self {
+        Self {
+            outer: None,
+            frames: Vec::new(),
         }
+    }
+
+    fn child(outer: &'a LexicalScopes<'a>) -> Self {
+        Self {
+            outer: Some(outer),
+            frames: Vec::new(),
+        }
+    }
+
+    fn push_frame(&mut self) {
+        self.frames.push(HashSet::new());
+    }
+
+    fn pop_frame(&mut self) {
+        self.frames.pop();
+    }
+
+    fn push_params(&mut self, body: &ast::FunctionBody) {
+        let params = body
+            .parameters()
+            .iter()
+            .filter_map(|param| match param {
+                ast::Parameter::Name(tok) => ident_name(tok).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        self.frames.push(params);
+    }
+
+    fn declare(&mut self, name: &str) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.insert(name.to_string());
+        }
+    }
+
+    fn declare_assignment(&mut self, assignment: &ast::LocalAssignment) {
+        for name_tok in assignment.names() {
+            if let Some(name) = ident_name(name_tok) {
+                self.declare(name);
+            }
+        }
+    }
+
+    fn is_shadowed(&self, name: &str) -> bool {
+        self.frames.iter().any(|frame| frame.contains(name))
+            || self.outer.is_some_and(|outer| outer.is_shadowed(name))
     }
 }
 
-fn check_type_methods(docs: &DocsIndex, masked: &str, diags: &mut Vec<Diagnostic>) {
-    let bytes = masked.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
+#[derive(Default)]
+struct NetProtocolState {
+    first_start: Option<Position>,
+    has_send: bool,
+    first_write: Option<Position>,
+    sent_messages: Vec<(String, Position)>,
+    received_messages: HashSet<String>,
+}
 
-    while i < len {
-        if bytes[i] == b':' {
-            if (i > 0 && bytes[i - 1] == b':') || (i + 1 < len && bytes[i + 1] == b':') {
-                i += 1;
-                continue;
+impl NetProtocolState {
+    fn record_member(&mut self, member: &str, pos: Position) {
+        if member == "start" {
+            self.first_start.get_or_insert(pos);
+        } else if member == "send" {
+            self.has_send = true;
+        } else if member.starts_with("write") {
+            self.first_write.get_or_insert(pos);
+        }
+    }
+
+    fn record_call(&mut self, member: &str, pos: Position, args: Option<&FunctionArgs>) {
+        self.record_member(member, pos);
+        let Some(args) = args else { return };
+        let Some((msg_name, arg_pos)) = first_string_arg(args) else {
+            return;
+        };
+        match member {
+            "start" => self.sent_messages.push((msg_name, arg_pos)),
+            "receive" => {
+                self.received_messages.insert(msg_name);
             }
-            let mem_start = i + 1;
-            if mem_start < len && is_ident_start(bytes[mem_start]) {
-                let mut mem_end = mem_start;
-                while mem_end < len && is_ident_char(bytes[mem_end]) {
-                    mem_end += 1;
+            _ => {}
+        }
+    }
+
+    fn into_diagnostics(self, realm: Realm) -> Vec<Diagnostic> {
+        let mut diagnostics = Vec::new();
+
+        if let Some(pos) = self.first_start {
+            if !self.has_send {
+                diagnostics.push(Diagnostic::at_pos(
+                    pos,
+                    "SF302",
+                    Severity::Warning,
+                    "'net.start()' is called without a corresponding 'net.send()'",
+                ));
+            }
+        } else if let Some(pos) = self.first_write {
+            diagnostics.push(Diagnostic::at_pos(
+                pos,
+                "SF302",
+                Severity::Warning,
+                "'net.write*' is called without 'net.start()'",
+            ));
+        }
+
+        if realm == Realm::Shared
+            && !self.sent_messages.is_empty()
+            && !self.received_messages.is_empty()
+        {
+            for (msg_name, pos) in self.sent_messages {
+                if !self.received_messages.contains(&msg_name) {
+                    diagnostics.push(Diagnostic::at_pos(
+                        pos,
+                        "SF303",
+                        Severity::Warning,
+                        format!(
+                            "'net.start(\"{}\")' has no matching 'net.receive(\"{}\", ...)' in this shared script",
+                            msg_name, msg_name
+                        ),
+                    ));
                 }
-                let method = &masked[mem_start..mem_end];
-                let mut look = mem_end;
-                while look < len && bytes[look].is_ascii_whitespace() {
-                    look += 1;
-                }
-                if look < len && bytes[look] == b'(' {
-                    if let Some(suggestion) = docs.type_method_case_suggestion(method) {
-                        let (line, col) = offset_to_line_col(masked, mem_start);
-                        diags.push(Diagnostic {
-                            line,
-                            column: col,
-                            code: "SF102".to_string(),
-                            severity: "error".to_string(),
-                            message: format!(
-                                "Invalid StarfallEx method casing ':{}' (did you mean ':{}'?)",
-                                method, suggestion
-                            ),
-                        });
-                    }
-                }
-                i = mem_end;
-                continue;
             }
         }
-        i += 1;
+
+        diagnostics
     }
 }
 
-fn check_hooks_and_hot_bodies(
-    docs: &DocsIndex,
-    no_comments: &str,
-    masked: &str,
-    effective_realm: &str,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let mut search_from = 0;
-    while let Some(rel) = masked[search_from..].find("hook.add") {
-        let pos = search_from + rel;
-        search_from = pos + 8;
+struct LibMember<'a> {
+    lib: &'a str,
+    member: &'a str,
+    pos: Position,
+}
 
-        if pos > 0 && is_ident_char(masked.as_bytes()[pos - 1]) {
-            continue;
+struct StarfallLintVisitor<'a> {
+    docs: &'a DocsIndex,
+    realm: Realm,
+    scopes: LexicalScopes<'static>,
+    diagnostics: Vec<Diagnostic>,
+    has_quota_check: bool,
+    zero_timers: Vec<Position>,
+    net: NetProtocolState,
+}
+
+impl StarfallLintVisitor<'_> {
+    fn check_lib_member(&mut self, access: &LibMember<'_>) {
+        if self.scopes.is_shadowed(access.lib) {
+            return;
         }
-        let after = skip_ws(no_comments, pos + 8);
-        if !no_comments[after..].starts_with('(') {
-            continue;
+        match self.docs.library_member_check(access.lib, access.member) {
+            MemberCheck::NotALibrary => {}
+            MemberCheck::WrongCase { suggestion, .. } => {
+                self.diagnostics.push(Diagnostic::at_pos(
+                    access.pos,
+                    "SF101",
+                    Severity::Error,
+                    format!(
+                        "Unknown StarfallEx function/field '{}.{}' (did you mean '{}.{}'?)",
+                        access.lib, access.member, access.lib, suggestion
+                    ),
+                ));
+            }
+            MemberCheck::Unknown => {
+                self.diagnostics.push(Diagnostic::at_pos(
+                    access.pos,
+                    "SF101",
+                    Severity::Error,
+                    format!(
+                        "Unknown StarfallEx library member '{}.{}'",
+                        access.lib, access.member
+                    ),
+                ));
+            }
+            MemberCheck::Found { realm } => {
+                let item_realm = Realm::parse(&realm).unwrap_or(Realm::Shared);
+                if self.realm.conflicts_with(item_realm) {
+                    self.diagnostics.push(Diagnostic::at_pos(
+                        access.pos,
+                        "SF105",
+                        Severity::Error,
+                        format!(
+                            "'{}.{}' is {}-only and cannot be used in a '--@{}' script",
+                            access.lib, access.member, item_realm, self.realm
+                        ),
+                    ));
+                }
+            }
         }
-        let arg_start = skip_ws(no_comments, after + 1);
-        let Some((hook_name, after_str)) = parse_lua_string_literal(no_comments, arg_start) else {
-            continue;
+    }
+
+    fn check_quota_reference(&mut self, tok: &TokenReference) {
+        if let Some(name) = ident_name(tok) {
+            if !self.scopes.is_shadowed(name) && QUOTA_FUNCTIONS.contains(&name) {
+                self.has_quota_check = true;
+            }
+        }
+    }
+
+    fn check_hook_add(&mut self, args: &FunctionArgs) {
+        let Some((hook_name, arg_pos)) = first_string_arg(args) else {
+            return;
         };
 
-        let (line, col) = offset_to_line_col(no_comments, arg_start);
-        match docs.hook_check(&hook_name) {
+        self.check_hook_name(&hook_name, arg_pos);
+
+        let lower_hook = hook_name.to_ascii_lowercase();
+        if HOT_HOOKS.contains(&lower_hook.as_str()) {
+            if let Some(Expression::Function(callback)) = nth_call_arg(args, 2) {
+                self.check_hot_hook_body(&hook_name, callback.body());
+            }
+        }
+    }
+
+    fn check_hook_name(&mut self, hook_name: &str, arg_pos: Position) {
+        match self.docs.hook_check(hook_name) {
             HookCheck::GluaAlias { suggestion } => {
-                diags.push(Diagnostic {
-                    line,
-                    column: col,
-                    code: "SF103".to_string(),
-                    severity: "error".to_string(),
-                    message: format!(
+                self.diagnostics.push(Diagnostic::at_pos(
+                    arg_pos,
+                    "SF103",
+                    Severity::Error,
+                    format!(
                         "GLua hook '{}' does not exist in StarfallEx (did you mean '{}'?)",
                         hook_name, suggestion
                     ),
-                });
+                ));
             }
             HookCheck::Found { realm } => {
-                if realms_conflict(effective_realm, &realm) {
-                    diags.push(Diagnostic {
-                        line,
-                        column: col,
-                        code: "SF104".to_string(),
-                        severity: "error".to_string(),
-                        message: format!(
+                let hook_realm = Realm::parse(&realm).unwrap_or(Realm::Shared);
+                if self.realm.conflicts_with(hook_realm) {
+                    self.diagnostics.push(Diagnostic::at_pos(
+                        arg_pos,
+                        "SF104",
+                        Severity::Error,
+                        format!(
                             "Hook '{}' is {}-only and cannot be used in a '--@{}' script",
-                            hook_name, realm, effective_realm
+                            hook_name, hook_realm, self.realm
                         ),
-                    });
+                    ));
                 }
             }
             HookCheck::Unknown => {}
         }
+    }
 
-        let lower_hook = hook_name.to_ascii_lowercase();
-        if matches!(
-            lower_hook.as_str(),
-            "think" | "tick" | "render" | "drawhud" | "renderoffscreen"
-        ) {
-            if let Some((body_start, body_end)) = find_callback_function_body(masked, after_str) {
-                let body = &masked[body_start..body_end];
+    fn check_hot_hook_body(&mut self, hook_name: &str, body: &ast::FunctionBody) {
+        let mut hot = HotHookVisitor {
+            scopes: LexicalScopes::child(&self.scopes),
+            expensive_calls: Vec::new(),
+            net_starts: Vec::new(),
+            has_net_guard: false,
+        };
+        // Visit the full FunctionBody so callback parameters shadow outer libraries.
+        body.visit(&mut hot);
 
-                for expensive in [
-                    "render.createFont",
-                    "render.createRenderTarget",
-                    "material.create",
-                    "mesh.createFromTable",
-                ] {
-                    if let Some(rel_exp) = body.find(expensive) {
-                        let (el, ec) = offset_to_line_col(masked, body_start + rel_exp);
-                        diags.push(Diagnostic {
-                            line: el,
-                            column: ec,
-                            code: "SF201".to_string(),
-                            severity: "warning".to_string(),
-                            message: format!(
-                                "Expensive resource creation '{}' inside hot hook '{}'; create it once outside the hook to avoid CPU/resource limits",
-                                expensive, hook_name
-                            ),
-                        });
-                    }
-                }
+        for (lib, member, pos) in hot.expensive_calls {
+            self.diagnostics.push(Diagnostic::at_pos(
+                pos,
+                "SF201",
+                Severity::Warning,
+                format!(
+                    "Expensive resource creation '{}.{}' inside hot hook '{}'; create it once outside the hook to avoid CPU/resource limits",
+                    lib, member, hook_name
+                ),
+            ));
+        }
 
-                if let Some(rel_net) = body.find("net.start") {
-                    let has_guard = body.contains("net.getBytesLeft")
-                        || body.contains("net.getBitsLeft")
-                        || body.contains("timer.curtime");
-                    if !has_guard {
-                        let (nl, nc) = offset_to_line_col(masked, body_start + rel_net);
-                        diags.push(Diagnostic {
-                            line: nl,
-                            column: nc,
-                            code: "SF301".to_string(),
-                            severity: "warning".to_string(),
-                            message: format!(
-                                "Calling 'net.start' inside hot hook '{}' without 'net.getBytesLeft()' or rate-limiting can exceed StarfallEx net limits",
-                                hook_name
-                            ),
-                        });
-                    }
-                }
+        if !hot.has_net_guard {
+            for pos in hot.net_starts {
+                self.diagnostics.push(Diagnostic::at_pos(
+                    pos,
+                    "SF301",
+                    Severity::Warning,
+                    format!(
+                        "Calling 'net.start' inside hot hook '{}' without 'net.getBytesLeft()' or rate-limiting can exceed StarfallEx net limits",
+                        hook_name
+                    ),
+                ));
             }
         }
     }
-}
 
-fn check_cpu_timers(masked: &str, diags: &mut Vec<Diagnostic>) {
-    let has_quota_check = masked.contains("quotaAverage")
-        || masked.contains("quotaUsed")
-        || masked.contains("quotaMax");
-    if has_quota_check {
-        return;
-    }
-
-    let mut search_from = 0;
-    while let Some(rel) = masked[search_from..].find("timer.create") {
-        let pos = search_from + rel;
-        search_from = pos + 12;
-        if let Some(open_rel) = masked[pos..].find('(') {
-            let args_start = pos + open_rel + 1;
-            let end_line = masked[args_start..]
-                .find('\n')
-                .map(|n| args_start + n)
-                .unwrap_or(masked.len());
-            let snippet: String = masked[args_start..end_line]
-                .chars()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect();
-            if snippet.contains(",0,0,") {
-                let (line, col) = offset_to_line_col(masked, pos);
-                diags.push(Diagnostic {
-                    line,
-                    column: col,
-                    code: "SF202".to_string(),
-                    severity: "warning".to_string(),
-                    message: "0-second repeating timer detected without CPU quota check ('quotaAverage()' / 'quotaUsed()')".to_string(),
-                });
+    fn check_timer_create(&mut self, pos: Position, args: &FunctionArgs) {
+        if let (Some(delay), Some(reps)) = (nth_call_arg(args, 1), nth_call_arg(args, 2)) {
+            if is_zero_number_expr(delay) && is_zero_number_expr(reps) {
+                self.zero_timers.push(pos);
             }
         }
     }
-}
 
-fn check_net_protocol(
-    no_comments: &str,
-    masked: &str,
-    effective_realm: &str,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let has_net_start = masked.contains("net.start");
-    let has_net_send = masked.contains("net.send");
-    let has_net_write = masked.contains("net.write");
-
-    if has_net_start && !has_net_send {
-        if let Some(pos) = masked.find("net.start") {
-            let (line, col) = offset_to_line_col(masked, pos);
-            diags.push(Diagnostic {
-                line,
-                column: col,
-                code: "SF302".to_string(),
-                severity: "warning".to_string(),
-                message: "'net.start()' is called without a corresponding 'net.send()'".to_string(),
-            });
-        }
-    } else if has_net_write && !has_net_start {
-        if let Some(pos) = masked.find("net.write") {
-            let (line, col) = offset_to_line_col(masked, pos);
-            diags.push(Diagnostic {
-                line,
-                column: col,
-                code: "SF302".to_string(),
-                severity: "warning".to_string(),
-                message: "'net.write*' is called without 'net.start()'".to_string(),
-            });
-        }
-    }
-
-    if effective_realm == "shared" {
-        let sent = extract_call_first_string_args(no_comments, masked, "net.start");
-        let received: HashSet<String> =
-            extract_call_first_string_args(no_comments, masked, "net.receive")
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect();
-
-        if !sent.is_empty() && !received.is_empty() {
-            for (msg_name, pos) in sent {
-                if !received.contains(&msg_name) {
-                    let (line, col) = offset_to_line_col(no_comments, pos);
-                    diags.push(Diagnostic {
-                        line,
-                        column: col,
-                        code: "SF303".to_string(),
-                        severity: "warning".to_string(),
-                        message: format!(
-                            "'net.start(\"{}\")' has no matching 'net.receive(\"{}\", ...)' in this shared script",
-                            msg_name, msg_name
-                        ),
-                    });
-                }
+    fn finish(mut self) -> Vec<Diagnostic> {
+        if !self.has_quota_check {
+            for pos in self.zero_timers {
+                self.diagnostics.push(Diagnostic::at_pos(
+                    pos,
+                    "SF202",
+                    Severity::Warning,
+                    "0-second repeating timer detected without CPU quota check ('quotaAverage()' / 'quotaUsed()')",
+                ));
             }
         }
+        self.diagnostics
+            .extend(self.net.into_diagnostics(self.realm));
+        self.diagnostics
     }
 }
 
-fn extract_call_first_string_args(
-    no_comments: &str,
-    masked: &str,
-    call_name: &str,
-) -> Vec<(String, usize)> {
-    let mut results = Vec::new();
-    let mut search_from = 0;
-    while let Some(rel) = masked[search_from..].find(call_name) {
-        let pos = search_from + rel;
-        search_from = pos + call_name.len();
-        if pos > 0 && is_ident_char(masked.as_bytes()[pos - 1]) {
-            continue;
-        }
-        let after = skip_ws(no_comments, pos + call_name.len());
-        if !no_comments[after..].starts_with('(') {
-            continue;
-        }
-        let arg_start = skip_ws(no_comments, after + 1);
-        if let Some((lit, _)) = parse_lua_string_literal(no_comments, arg_start) {
-            results.push((lit, arg_start));
+impl Visitor for StarfallLintVisitor<'_> {
+    fn visit_block(&mut self, _node: &Block) {
+        self.scopes.push_frame();
+    }
+
+    fn visit_block_end(&mut self, _node: &Block) {
+        self.scopes.pop_frame();
+    }
+
+    fn visit_function_body(&mut self, node: &ast::FunctionBody) {
+        self.scopes.push_params(node);
+    }
+
+    fn visit_function_body_end(&mut self, _node: &ast::FunctionBody) {
+        self.scopes.pop_frame();
+    }
+
+    fn visit_local_function(&mut self, node: &ast::LocalFunction) {
+        if let Some(name) = ident_name(node.name()) {
+            self.scopes.declare(name);
         }
     }
-    results
+
+    fn visit_local_assignment_end(&mut self, node: &ast::LocalAssignment) {
+        self.scopes.declare_assignment(node);
+    }
+
+    fn visit_var(&mut self, node: &Var) {
+        if let Var::Name(tok) = node {
+            self.check_quota_reference(tok);
+        }
+    }
+
+    fn visit_var_expression(&mut self, node: &VarExpression) {
+        let Some(access) = extract_lib_member(node.prefix(), node.suffixes()) else {
+            return;
+        };
+        self.check_lib_member(&access);
+        if !self.scopes.is_shadowed(access.lib) && access.lib == "net" {
+            self.net.record_member(access.member, access.pos);
+        }
+    }
+
+    fn visit_function_call(&mut self, node: &ast::FunctionCall) {
+        if let Prefix::Name(tok) = node.prefix() {
+            self.check_quota_reference(tok);
+        }
+
+        let Some((access, call_args)) = extract_lib_member_call(node.prefix(), node.suffixes())
+        else {
+            return;
+        };
+        self.check_lib_member(&access);
+
+        if self.scopes.is_shadowed(access.lib) {
+            return;
+        }
+
+        match (access.lib, access.member, call_args) {
+            ("hook", "add", Some(args)) => self.check_hook_add(args),
+            ("timer", "create", Some(args)) => self.check_timer_create(access.pos, args),
+            ("net", member, args) => self.net.record_call(member, access.pos, args),
+            _ => {}
+        }
+    }
+
+    fn visit_method_call(&mut self, node: &ast::MethodCall) {
+        let name_tok = node.name();
+        let Some(method) = ident_name(name_tok) else {
+            return;
+        };
+        if let Some(suggestion) = self.docs.type_method_case_suggestion(method) {
+            self.diagnostics.push(Diagnostic::at_pos(
+                name_tok.token().start_position(),
+                "SF102",
+                Severity::Error,
+                format!(
+                    "Invalid StarfallEx method casing ':{}' (did you mean ':{}'?)",
+                    method, suggestion
+                ),
+            ));
+        }
+    }
 }
 
-fn find_callback_function_body(masked: &str, start: usize) -> Option<(usize, usize)> {
-    let slice = &masked[start..];
-    let fn_rel = slice.find("function")?;
-    let fn_pos = start + fn_rel;
-    if fn_rel > 200 {
+struct HotHookVisitor<'a> {
+    scopes: LexicalScopes<'a>,
+    expensive_calls: Vec<(&'static str, &'static str, Position)>,
+    net_starts: Vec<Position>,
+    has_net_guard: bool,
+}
+
+impl HotHookVisitor<'_> {
+    fn record_access(&mut self, access: &LibMember<'_>) {
+        if self.scopes.is_shadowed(access.lib) {
+            return;
+        }
+        if let Some(&(lib, member)) = EXPENSIVE_HOOK_CALLS
+            .iter()
+            .find(|&&(l, m)| l == access.lib && m == access.member)
+        {
+            self.expensive_calls.push((lib, member, access.pos));
+        }
+        if access.lib == "net" && access.member == "start" {
+            self.net_starts.push(access.pos);
+        }
+        if NET_GUARD_CALLS
+            .iter()
+            .any(|&(l, m)| l == access.lib && m == access.member)
+        {
+            self.has_net_guard = true;
+        }
+    }
+}
+
+impl Visitor for HotHookVisitor<'_> {
+    fn visit_block(&mut self, _node: &Block) {
+        self.scopes.push_frame();
+    }
+
+    fn visit_block_end(&mut self, _node: &Block) {
+        self.scopes.pop_frame();
+    }
+
+    fn visit_function_body(&mut self, node: &ast::FunctionBody) {
+        self.scopes.push_params(node);
+    }
+
+    fn visit_function_body_end(&mut self, _node: &ast::FunctionBody) {
+        self.scopes.pop_frame();
+    }
+
+    fn visit_local_function(&mut self, node: &ast::LocalFunction) {
+        if let Some(name) = ident_name(node.name()) {
+            self.scopes.declare(name);
+        }
+    }
+
+    fn visit_local_assignment_end(&mut self, node: &ast::LocalAssignment) {
+        self.scopes.declare_assignment(node);
+    }
+
+    fn visit_var_expression(&mut self, node: &VarExpression) {
+        if let Some(access) = extract_lib_member(node.prefix(), node.suffixes()) {
+            self.record_access(&access);
+        }
+    }
+
+    fn visit_function_call(&mut self, node: &ast::FunctionCall) {
+        if let Some(access) = extract_lib_member(node.prefix(), node.suffixes()) {
+            self.record_access(&access);
+        }
+    }
+}
+
+fn ident_name(tok: &TokenReference) -> Option<&str> {
+    match tok.token().token_type() {
+        TokenType::Identifier { identifier } => Some(identifier.as_str()),
+        _ => None,
+    }
+}
+
+fn extract_lib_member<'a>(
+    prefix: &'a Prefix,
+    mut suffixes: impl Iterator<Item = &'a Suffix>,
+) -> Option<LibMember<'a>> {
+    let Prefix::Name(prefix_tok) = prefix else {
         return None;
-    }
-    let open_paren = masked[fn_pos..].find('(')? + fn_pos;
-    let close_paren = masked[open_paren..].find(')')? + open_paren;
-    let body_start = close_paren + 1;
-
-    let mut depth: i32 = 1;
-    let bytes = masked.as_bytes();
-    let len = bytes.len();
-    let mut i = body_start;
-
-    while i < len {
-        if is_ident_start(bytes[i]) {
-            let kw_start = i;
-            let prev_is_accessor = kw_start > 0
-                && (bytes[kw_start - 1] == b'.' || bytes[kw_start - 1] == b':');
-            while i < len && is_ident_char(bytes[i]) {
-                i += 1;
-            }
-            if prev_is_accessor {
-                continue;
-            }
-            match &masked[kw_start..i] {
-                "function" | "if" | "for" | "while" | "repeat" => depth += 1,
-                "end" | "until" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((body_start, kw_start));
-                    }
-                }
-                _ => {}
-            }
-        } else {
-            i += 1;
-        }
-    }
-
-    Some((body_start, len))
-}
-
-fn realms_conflict(script_realm: &str, item_realm: &str) -> bool {
-    (script_realm == "server" && item_realm == "client")
-        || (script_realm == "client" && item_realm == "server")
-}
-
-fn strip_lua_comments(code: &str) -> String {
-    let bytes = code.as_bytes();
-    let len = bytes.len();
-    let mut out = bytes.to_vec();
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'[' {
-            if let Some((eq_count, content_start)) = match_long_bracket(bytes, i) {
-                i = find_long_bracket_end(bytes, content_start, eq_count);
-                continue;
-            }
-        }
-        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            let comment_start = i;
-            if let Some((eq_count, content_start)) = match_long_bracket(bytes, i + 2) {
-                let comment_end = find_long_bracket_end(bytes, content_start, eq_count);
-                for b in &mut out[comment_start..comment_end] {
-                    if *b != b'\n' && *b != b'\r' {
-                        *b = b' ';
-                    }
-                }
-                i = comment_end;
-            } else {
-                while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                    out[i] = b' ';
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-
-    String::from_utf8(out).unwrap_or_else(|_| code.to_string())
-}
-
-fn mask_lua_strings(code_no_comments: &str) -> String {
-    let bytes = code_no_comments.as_bytes();
-    let len = bytes.len();
-    let mut out = bytes.to_vec();
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            out[i] = b' ';
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    out[i] = b' ';
-                    if i + 1 < len && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' {
-                        out[i + 1] = b' ';
-                    }
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                let ch = bytes[i];
-                if ch != b'\n' && ch != b'\r' {
-                    out[i] = b' ';
-                }
-                i += 1;
-                if ch == quote {
-                    break;
-                }
-            }
-            continue;
-        }
-        if bytes[i] == b'[' {
-            if let Some((eq_count, content_start)) = match_long_bracket(bytes, i) {
-                let end = find_long_bracket_end(bytes, content_start, eq_count);
-                for b in &mut out[i..end] {
-                    if *b != b'\n' && *b != b'\r' {
-                        *b = b' ';
-                    }
-                }
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    String::from_utf8(out).unwrap_or_else(|_| code_no_comments.to_string())
-}
-
-fn match_long_bracket(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    if start >= bytes.len() || bytes[start] != b'[' {
-        return None;
-    }
-    let mut i = start + 1;
-    let mut eq_count = 0;
-    while i < bytes.len() && bytes[i] == b'=' {
-        eq_count += 1;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'[' {
-        Some((eq_count, i + 1))
-    } else {
-        None
-    }
-}
-
-fn find_long_bracket_end(bytes: &[u8], mut i: usize, eq_count: usize) -> usize {
-    let len = bytes.len();
-    while i < len {
-        if bytes[i] == b']' {
-            let mut j = i + 1;
-            let mut eq = 0;
-            while j < len && bytes[j] == b'=' && eq < eq_count {
-                eq += 1;
-                j += 1;
-            }
-            if eq == eq_count && j < len && bytes[j] == b']' {
-                return j + 1;
-            }
-        }
-        i += 1;
-    }
-    len
-}
-
-fn parse_lua_string_literal(s: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    if start >= bytes.len() {
-        return None;
-    }
-    let quote = bytes[start];
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
-    let mut out = String::new();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            out.push(bytes[i + 1] as char);
-            i += 2;
-            continue;
-        }
-        if bytes[i] == quote {
-            return Some((out, i + 1));
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    None
-}
-
-fn skip_ws(s: &str, mut i: usize) -> usize {
-    let bytes = s.as_bytes();
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i
-}
-
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn offset_to_line_col(s: &str, offset: usize) -> (usize, usize) {
-    let prefix = &s[..offset.min(s.len())];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-    let col = match prefix.rfind('\n') {
-        Some(nl) => offset - nl,
-        None => offset + 1,
     };
-    (line, col)
+    let lib = ident_name(prefix_tok)?;
+    let Some(Suffix::Index(Index::Dot {
+        name: member_tok, ..
+    })) = suffixes.next()
+    else {
+        return None;
+    };
+    let member = ident_name(member_tok)?;
+    Some(LibMember {
+        lib,
+        member,
+        pos: prefix_tok.token().start_position(),
+    })
+}
+
+fn extract_lib_member_call<'a>(
+    prefix: &'a Prefix,
+    mut suffixes: impl Iterator<Item = &'a Suffix>,
+) -> Option<(LibMember<'a>, Option<&'a FunctionArgs>)> {
+    let access = extract_lib_member(prefix, suffixes.by_ref())?;
+    let call_args = match suffixes.next() {
+        Some(Suffix::Call(Call::AnonymousCall(args))) => Some(args.as_ref()),
+        _ => None,
+    };
+    Some((access, call_args))
+}
+
+fn nth_call_arg(args: &FunctionArgs, index: usize) -> Option<&Expression> {
+    match args {
+        FunctionArgs::Parentheses { arguments, .. } => arguments.iter().nth(index),
+        _ => None,
+    }
+}
+
+fn first_string_arg(args: &FunctionArgs) -> Option<(String, Position)> {
+    match args {
+        FunctionArgs::Parentheses { arguments, .. } => {
+            decode_lua_string_expr(arguments.iter().next()?)
+        }
+        FunctionArgs::String(tok) => decode_lua_string_token_ref(tok),
+        _ => None,
+    }
+}
+
+fn decode_lua_string_expr(expr: &Expression) -> Option<(String, Position)> {
+    match expr {
+        Expression::String(tok) => decode_lua_string_token_ref(tok),
+        Expression::Parentheses { expression, .. } => decode_lua_string_expr(expression),
+        _ => None,
+    }
+}
+
+fn decode_lua_string_token_ref(tok: &TokenReference) -> Option<(String, Position)> {
+    let TokenType::StringLiteral {
+        literal,
+        quote_type,
+        ..
+    } = tok.token().token_type()
+    else {
+        return None;
+    };
+
+    let decoded = match quote_type {
+        StringLiteralQuoteType::Brackets => literal
+            .as_str()
+            .strip_prefix("\r\n")
+            .or_else(|| literal.as_str().strip_prefix('\n'))
+            .unwrap_or(literal.as_str())
+            .to_string(),
+        _ => unescape_lua_quoted_string(literal.as_str()),
+    };
+
+    Some((decoded, tok.token().start_position()))
+}
+
+fn unescape_lua_quoted_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            decode_escape(&mut chars, &mut out);
+        } else {
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
+fn decode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+    let Some(esc) = chars.next() else { return };
+    match esc {
+        'a' => out.push('\x07'),
+        'b' => out.push('\x08'),
+        'f' => out.push('\x0c'),
+        'n' => out.push('\n'),
+        'r' => out.push('\r'),
+        't' => out.push('\t'),
+        'v' => out.push('\x0b'),
+        '\\' => out.push('\\'),
+        '"' => out.push('"'),
+        '\'' => out.push('\''),
+        '\n' => out.push('\n'),
+        '\r' => {
+            chars.next_if_eq(&'\n');
+            out.push('\n');
+        }
+        'x' => decode_hex_escape(chars, out),
+        d if d.is_ascii_digit() => decode_decimal_escape(d, chars, out),
+        other => out.push(other),
+    }
+}
+
+fn decode_hex_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+    let mut hex = String::with_capacity(2);
+    for _ in 0..2 {
+        if let Some(ch) = chars.next_if(char::is_ascii_hexdigit) {
+            hex.push(ch);
+        } else {
+            break;
+        }
+    }
+    if hex.len() == 2 {
+        if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+            out.push(byte as char);
+            return;
+        }
+    }
+    out.push('x');
+    out.push_str(&hex);
+}
+
+fn decode_decimal_escape(
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) {
+    let mut digits = String::with_capacity(3);
+    digits.push(first);
+    for _ in 0..2 {
+        if let Some(ch) = chars.next_if(char::is_ascii_digit) {
+            digits.push(ch);
+        } else {
+            break;
+        }
+    }
+    if let Ok(val) = digits.parse::<u16>() {
+        if val <= u8::MAX as u16 {
+            out.push((val as u8) as char);
+            return;
+        }
+    }
+    out.push_str(&digits);
+}
+
+fn is_zero_number_expr(expr: &Expression) -> bool {
+    match expr {
+        Expression::Number(tok) => matches!(
+            tok.token().token_type(),
+            TokenType::Number { text } if is_lua_zero_literal(text.as_str())
+        ),
+        Expression::Parentheses { expression, .. } => is_zero_number_expr(expression),
+        Expression::UnaryOperator { unop, expression } => {
+            matches!(unop, ast::UnOp::Minus(_)) && is_zero_number_expr(expression)
+        }
+        _ => false,
+    }
+}
+
+fn is_lua_zero_literal(raw: &str) -> bool {
+    let trimmed = raw
+        .trim_end_matches(['u', 'U', 'l', 'L', 'i', 'I'])
+        .replace('_', "");
+    let mantissa = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        hex.split_once(['p', 'P']).map_or(hex, |(m, _)| m)
+    } else {
+        trimmed
+            .split_once(['e', 'E'])
+            .map_or(trimmed.as_str(), |(m, _)| m)
+    };
+    !mantissa.is_empty() && mantissa.contains('0') && mantissa.chars().all(|c| c == '0' || c == '.')
 }
 
 fn find_luacheck(custom_bin: Option<&str>) -> Option<PathBuf> {
     if let Some(bin) = custom_bin {
-        let p = PathBuf::from(bin);
-        if p.is_file() {
-            return Some(p);
+        let path = PathBuf::from(bin);
+        if path.is_file() {
+            return Some(path);
         }
         return find_in_path(bin);
     }
     find_in_path("luacheck")
 }
 
+fn has_windows_exec_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("exe" | "bat" | "cmd")
+    )
+}
+
+fn is_windows_batch_file(path: &Path) -> bool {
+    cfg!(windows)
+        && matches!(
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("bat" | "cmd")
+        )
+}
+
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    let candidates: Vec<String> = if cfg!(windows) {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".exe") || lower.ends_with(".bat") || lower.ends_with(".cmd") {
-            vec![name.to_string()]
-        } else {
-            vec![
-                format!("{}.exe", name),
-                format!("{}.bat", name),
-                format!("{}.cmd", name),
-                name.to_string(),
-            ]
-        }
+    let candidates = if cfg!(windows) && !has_windows_exec_ext(Path::new(name)) {
+        vec![
+            format!("{}.exe", name),
+            format!("{}.bat", name),
+            format!("{}.cmd", name),
+            name.to_string(),
+        ]
     } else {
         vec![name.to_string()]
     };
 
-    for dir in std::env::split_paths(&path_var) {
-        for cand in &candidates {
-            let full = dir.join(cand);
-            if full.is_file() {
-                return Some(full);
-            }
-        }
-    }
-    None
+    std::env::split_paths(&path_var).find_map(|dir| {
+        candidates
+            .iter()
+            .map(|cand| dir.join(cand))
+            .find(|full| full.is_file())
+    })
 }
 
 fn run_luacheck(
     docs: &DocsIndex,
     code: &str,
-    realm: &str,
+    realm: Realm,
     bin_path: &Path,
-) -> Result<Vec<Diagnostic>, String> {
-    let temp_dir = TempDir::new().map_err(|e| format!("Failed to create temp dir: {}", e))?;
+) -> Result<Vec<Diagnostic>, LintError> {
+    let temp_dir = TempDir::new().map_err(LintError::TempDir)?;
     let lua_path = temp_dir.path().join("script.lua");
     let rc_path = temp_dir.path().join(".luacheckrc");
 
-    std::fs::write(&lua_path, code)
-        .map_err(|e| format!("Failed to write temp script.lua: {}", e))?;
+    std::fs::write(&lua_path, code).map_err(|source| LintError::TempWrite {
+        file: "script.lua",
+        source,
+    })?;
 
-    let globals = docs.globals_for_realm(realm);
-    let rc_content = build_luacheckrc(&globals);
-    std::fs::write(&rc_path, rc_content)
-        .map_err(|e| format!("Failed to write temp .luacheckrc: {}", e))?;
+    let rc_content = build_luacheckrc(&docs.globals_for_realm(realm.as_str()));
+    std::fs::write(&rc_path, rc_content).map_err(|source| LintError::TempWrite {
+        file: ".luacheckrc",
+        source,
+    })?;
 
     let output = invoke_luacheck(bin_path, &rc_path, &lua_path)?;
     let status_code = output.status.code().unwrap_or(3);
     if status_code >= 3 {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(format!(
-            "luacheck failed with exit code {}: {}{}",
-            status_code, stdout, stderr
-        ));
+        return Err(LintError::LuacheckFailed {
+            code: status_code,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_luacheck_plain(&stdout))
+    Ok(parse_luacheck_plain(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 fn build_luacheckrc(globals: &[String]) -> String {
     let mut out = String::from("std = \"none\"\nunused_args = false\nread_globals = {\n");
-    for g in globals {
-        out.push_str(&format!("    \"{}\",\n", g));
+    for global in globals {
+        let _ = writeln!(out, "    \"{}\",", global);
     }
     out.push_str("}\n");
     out
@@ -855,85 +1187,54 @@ fn invoke_luacheck(
     bin_path: &Path,
     rc_path: &Path,
     lua_path: &Path,
-) -> Result<std::process::Output, String> {
-    let rc_str = rc_path.to_string_lossy().to_string();
-    let lua_str = lua_path.to_string_lossy().to_string();
-    let bin_str = bin_path.to_string_lossy().to_string();
-
-    let args = [
-        "--formatter",
-        "plain",
-        "--codes",
-        "--no-color",
-        "--config",
-        rc_str.as_str(),
-        lua_str.as_str(),
-    ];
-
-    let is_batch = cfg!(windows)
-        && matches!(
-            bin_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .as_deref(),
-            Some("bat") | Some("cmd")
-        );
-
-    let output = if is_batch {
-        Command::new("cmd")
-            .arg("/C")
-            .arg(&bin_str)
-            .args(args)
-            .output()
+) -> Result<std::process::Output, LintError> {
+    let mut cmd = if is_windows_batch_file(bin_path) {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(bin_path);
+        cmd
     } else {
-        Command::new(bin_path).args(args).output()
+        Command::new(bin_path)
     };
 
-    output.map_err(|e| format!("Failed to execute luacheck ({}): {}", bin_str, e))
+    cmd.args(["--formatter", "plain", "--codes", "--no-color", "--config"])
+        .arg(rc_path)
+        .arg(lua_path)
+        .output()
+        .map_err(|source| LintError::LuacheckExec {
+            bin: bin_path.to_path_buf(),
+            source,
+        })
 }
 
 fn parse_luacheck_plain(stdout: &str) -> Vec<Diagnostic> {
-    let mut diags = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(diag) = parse_plain_line(trimmed) {
-            diags.push(diag);
-        }
-    }
-    diags
+    stdout
+        .lines()
+        .filter_map(|line| parse_plain_line(line.trim()))
+        .collect()
 }
 
 fn parse_plain_line(line: &str) -> Option<Diagnostic> {
-    let code_start_marker = line.find(": (")?;
-    let before_code = &line[..code_start_marker];
-    let after_marker = &line[code_start_marker + 3..];
-    let close_paren = after_marker.find(") ")?;
-    let code = after_marker[..close_paren].trim().to_string();
-    let message = after_marker[close_paren + 2..].trim().to_string();
+    let (before_code, after_marker) = line.split_once(": (")?;
+    let (raw_code, raw_message) = after_marker.split_once(") ")?;
+    let (before_col, col_str) = before_code.rsplit_once(':')?;
+    let (_, line_str) = before_col.rsplit_once(':')?;
 
-    let mut parts = before_code.rsplitn(3, ':');
-    let col_str = parts.next()?;
-    let line_str = parts.next()?;
     let line_num = line_str.trim().parse::<usize>().ok()?;
     let col_num = col_str.trim().parse::<usize>().ok()?;
-
+    let code = raw_code.trim();
     let severity = if code.starts_with('E') {
-        "error"
+        Severity::Error
     } else {
-        "warning"
+        Severity::Warning
     };
 
-    Some(Diagnostic {
-        line: line_num,
-        column: col_num,
+    Some(Diagnostic::new(
+        line_num,
+        col_num,
         code,
-        severity: severity.to_string(),
-        message,
-    })
+        severity,
+        raw_message.trim(),
+    ))
 }
 
 #[cfg(test)]
@@ -950,7 +1251,7 @@ mod tests {
         assert!(report
             .diagnostics
             .iter()
-            .any(|d| d.code == "SF002" && d.severity == "error"));
+            .any(|d| d.code == "SF002" && d.severity == Severity::Error));
     }
 
     #[test]
@@ -1001,7 +1302,7 @@ end)
         assert!(report
             .diagnostics
             .iter()
-            .any(|d| d.code == "E011" && d.severity == "error"));
+            .any(|d| d.code == "E011" && d.severity == Severity::Error));
     }
 
     #[test]
@@ -1067,19 +1368,192 @@ net.receive("SyncData", function() end)
     fn missing_luacheck_degrades_gracefully_with_sf000() {
         let docs = DocsIndex::from_embedded().unwrap();
         let code = "--@client\nrender.DrawRect(0, 0, 10, 10)\n";
-        let report = check_code_with_luacheck(
-            &docs,
-            code,
-            None,
-            Some("nonexistent_luacheck_xyz.bat"),
-        )
-        .expect("missing luacheck should degrade gracefully");
+        let report =
+            check_code_with_luacheck(&docs, code, None, Some("nonexistent_luacheck_xyz.bat"))
+                .expect("missing luacheck should degrade gracefully");
         assert!(!report.luacheck_available);
         assert!(!report.ok);
         assert!(report
             .diagnostics
             .iter()
-            .any(|d| d.code == "SF000" && d.severity == "warning"));
+            .any(|d| d.code == "SF000" && d.severity == Severity::Warning));
         assert!(report.diagnostics.iter().any(|d| d.code == "SF101"));
+    }
+
+    #[test]
+    fn missing_luacheck_still_reports_full_moon_syntax_errors() {
+        let docs = DocsIndex::from_embedded().unwrap();
+        let code = "local x = \n";
+        let report =
+            check_code_with_luacheck(&docs, code, None, Some("nonexistent_luacheck_xyz.bat"))
+                .expect("missing luacheck should degrade gracefully");
+        assert!(!report.luacheck_available);
+        assert!(!report.ok);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SF000" && d.severity == Severity::Warning));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SF003" && d.severity == Severity::Error));
+    }
+
+    #[test]
+    fn ast_ignores_directives_and_calls_inside_strings_and_comments() {
+        let docs = DocsIndex::from_embedded().unwrap();
+        let code = r#"--@name Safe
+--@client
+local s = [[
+--@server
+--@unknown_directive
+render.DrawRect(0, 0, 10, 10)
+hook.add("HUDPaint", "fake", function() end)
+]]
+-- render.BadCall()
+print(s)
+"#;
+        let report = check_code(&docs, code, None).unwrap();
+        assert!(
+            report.ok,
+            "expected ok=true, got diagnostics: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn ast_handles_shadowed_locals_sugar_calls_and_multiline_timer() {
+        let docs = DocsIndex::from_embedded().unwrap();
+        let code = r#"--@shared
+local function helper(render)
+    render.customMethod()
+end
+helper({})
+timer.create(
+    "spin",
+    0.0,
+    0,
+    function()
+        print("tick")
+    end
+)
+net.start [[sync_a]]
+net.send()
+net.receive("sync_b", function() end)
+local me = owner()
+me:GetPos "arg"
+"#;
+        let report = check_code(&docs, code, None).unwrap();
+        assert!(!report.ok);
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "SF101" && d.message.contains("customMethod")),
+            "shadowed local 'render' should not trigger SF101: {:?}",
+            report.diagnostics
+        );
+        assert!(report.diagnostics.iter().any(|d| d.code == "SF202"));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SF303" && d.message.contains("sync_a")));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SF102" && d.message.contains(":getPos")));
+    }
+
+    #[test]
+    fn ast_handles_luajit_syntax_and_zero_timer_with_quota_guard() {
+        let docs = DocsIndex::from_embedded().unwrap();
+        let code = r#"--@server
+local x = 1LL
+print(x)
+timer.create("guarded", 0, 0, function()
+    if quotaAverage() > 0.5 then return end
+    goto skip
+    ::skip::
+end)
+"#;
+        let report = check_code(&docs, code, None).unwrap();
+        assert!(
+            !report.diagnostics.iter().any(|d| d.code == "SF202"),
+            "quotaAverage() should suppress SF202: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            !report.diagnostics.iter().any(|d| d.code == "SF003"),
+            "LuaJIT syntax should parse cleanly: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn ast_hot_hook_respects_callback_params_and_ignores_guard_in_string() {
+        let docs = DocsIndex::from_embedded().unwrap();
+        let code = r#"--@client
+hook.add("render", "shadowed", function(render)
+    render.createFont("Roboto", 16)
+end)
+hook.add("think", "spam", function()
+    local note = "net.getBytesLeft()"
+    print(note)
+    net.start("ping")
+    net.send()
+end)
+"#;
+        let report = check_code(&docs, code, None).unwrap();
+        assert!(
+            !report.diagnostics.iter().any(|d| d.code == "SF201"),
+            "callback parameter 'render' should shadow outer library: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| d.code == "SF301"),
+            "string containing net.getBytesLeft() must not suppress SF301: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn invalid_realm_returns_typed_error_and_json_preserves_lowercase_enums() {
+        let docs = DocsIndex::from_embedded().unwrap();
+        let err = check_code_with_luacheck(&docs, "", Some("menu"), Some("missing.bat"))
+            .expect_err("invalid realm must fail");
+        assert!(matches!(err, LintError::InvalidRealm(ref r) if r == "menu"));
+
+        let report = check_code_with_luacheck(
+            &docs,
+            "--@client\nrender.DrawRect(0, 0, 1, 1)\n",
+            None,
+            Some("missing.bat"),
+        )
+        .unwrap();
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["realm"], "client");
+        assert!(json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "SF101" && d["severity"] == "error"));
+        assert!(json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "SF000" && d["severity"] == "warning"));
+    }
+
+    #[test]
+    fn parse_plain_line_handles_windows_drive_prefix() {
+        let diag = parse_plain_line(
+            r"C:\Temp\script.lua:12:5: (W113) accessing undefined global 'LocalPlayer'",
+        )
+        .expect("valid luacheck line");
+        assert_eq!(diag.line, 12);
+        assert_eq!(diag.column, 5);
+        assert_eq!(diag.code, "W113");
+        assert_eq!(diag.severity, Severity::Warning);
+        assert_eq!(diag.message, "accessing undefined global 'LocalPlayer'");
     }
 }
